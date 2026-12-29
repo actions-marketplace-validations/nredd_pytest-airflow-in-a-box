@@ -1,134 +1,172 @@
-# Airflow 2->3 Migration
+# Migrating from Airflow 2 to Airflow 3
 
-Move the suite in four passes, from static checks to a real cross-family comparison:
+`painbox` supports both certified Airflow 2 releases (`2.7.3`, `2.8.4`, `2.9.3`, `2.10.5`, `2.11.2`) and Airflow 3 (`3.1+`) so one Dag test suite can stay green throughout an Airflow 2 -> 3 migration. Rather than porting blindly in a single branch, work through three incremental stages: static lint, runtime deprecation gating on Airflow 2, and automated two-environment outcome diffing between Airflow 2 and Airflow 3.
 
-1. Find removed imports and symbols with Ruff.
-2. Turn executed Airflow 2 deprecations into failures.
-3. Record the passing 2.x contract and compare it on 3.x.
-4. Automate both environments with `airflow-migration-diff`.
+For exhaustive flag definitions and programmatic APIs, see [CLI and INI options](../reference/cli-and-ini.md), [Markers](../reference/markers.md), and [Python API and matchers](../reference/python-api.md).
 
-Keep both families green while you migrate. Remove the family gates, baseline artifacts, and
-migration-only assertions after cutover.
+## Set up dual virtual environments
 
-## Start with ruff
+Keep two side-by-side virtual environments in your Dag repository -- `.venv-af2` for your current Airflow 2 target (for example `2.11.2`) and `.venv-af3` for your Airflow 3 target (for example `3.4.1`). Follow the single-pass Airflow 3 and two-pass Airflow 2 constrained installation commands in [Installation and compatibility](../reference/compatibility.md#constrained-installation), passing `--python .venv-af2/bin/python` and `--python .venv-af3/bin/python` respectively, and install your Dag repository's own provider and operator requirements into each environment as needed.
 
-Enable rules for APIs removed from Airflow 3:
+## Stage 1 -- Static lint pass
 
-```toml
-[tool.ruff.lint]
-extend-select = ["AIR301", "AIR302"]
-```
-
-Ruff finds removed APIs in source that tests never execute. It cannot find runtime deprecations
-from Airflow or providers.
-
-Delay `AIR311` and `AIR312` until cutover: their replacements may not import on Airflow 2, and
-`AIR311` has safe fixes that `ruff check --fix` will apply. To inventory those findings without
-rewriting the dual-family branch, run them in a non-gating job and disable their fixes:
-
-```toml
-[tool.ruff.lint]
-extend-select = ["AIR301", "AIR302", "AIR311", "AIR312"]
-unfixable = ["AIR311", "AIR312"]
-```
-
-Family markers control whether a test runs; they cannot protect a module whose import already
-uses a 3.x-only path.
-
-## Migration-strict mode
-
-Run the Airflow 2 leg with:
+Start with `ruff`'s Airflow 3 migration rules before running any tests:
 
 ```console
-pytest --airflow-migration-strict
+ruff check --select AIR301,AIR302 dags/ tests/
 ```
 
-This turns `RemovedInAirflow3Warning` and `AirflowProviderDeprecationWarning` raised during tests
-into failures. Collection warnings remain nonfatal because Airflow 2 emits the same categories
-while importing. Plain `DeprecationWarning` is not promoted.
+`AIR301` flags symbols removed in Airflow 3 and `AIR302` flags moved imports and deprecated signatures. Fixing these mechanically eliminates the bulk of import-time breakage before you ever run Airflow 3.
 
-Use pytest's normal warning filters for a migration you have deliberately deferred:
+## Stage 2 -- Runtime deprecation gate on Airflow 2
 
-```ini
-[pytest]
-filterwarnings =
-    ignore:known message:airflow.exceptions.RemovedInAirflow3Warning
-```
-
-The option emits `MigrationStrictNoOpWarning` when it is a no-op on Airflow 3 or when Airflow is
-absent. Prefer Airflow 2.11 for this pass because it contains the final 2.x deprecation signals.
-
-## Diffing outcomes across the upgrade
-
-First record the current 2.x suite:
+While still running on Airflow 2 (especially `2.11.2`, which emits `RemovedInAirflow3Warning` across removed APIs), enable migration-strict mode:
 
 ```console
-pytest --airflow-record=baseline.json
+.venv-af2/bin/pytest --airflow-migration-strict
 ```
 
-Then run the same suite on 3.x, compare it with the baseline, and retain the new recording:
+You can also enable it persistently in `pyproject.toml` with `airflow_migration_strict = true`.
+
+`--airflow-migration-strict` prepends `error::airflow.exceptions.RemovedInAirflow3Warning` and `error::airflow.exceptions.AirflowProviderDeprecationWarning` to pytest's `filterwarnings` during the **runtest phase only** (after collection and database bootstrap finish, so Airflow's own import-time deprecations do not abort startup). Plain `DeprecationWarning` is intentionally excluded so unrelated third-party deprecations do not create noise.
+
+Off the Airflow 2.x family (for example, when running the same command in `.venv-af3`), `--airflow-migration-strict` is a no-op and emits `MigrationStrictNoOpWarning` once at configure time.
+
+## Stage 3 -- Two-environment outcome diff
+
+Once your Airflow 2 suite is clean, record a baseline artifact in `.venv-af2` and compare live Airflow 3 runs against it in `.venv-af3`:
 
 ```console
-pytest --airflow-baseline=baseline.json --airflow-record=live.json
+# 1. Record the Airflow 2 baseline
+.venv-af2/bin/pytest --airflow-smoke --airflow-record=baseline-af2.json
+
+# 2. Compare Airflow 3 against that baseline
+.venv-af3/bin/pytest --airflow-smoke --airflow-baseline=baseline-af2.json
 ```
 
-The comparison distinguishes regressions from failures that already existed, fixes, family-
-gated tests, and added or missing node IDs. Node IDs match exactly, so give parametrized tests
-stable `ids=` values.
+### Per-file Dag import attribution with `--airflow-smoke`
 
-Use `--airflow-baseline-select=passing` for the normal repair loop: it runs only tests that
-passed in the baseline, where every failure is a possible regression. If migration CI must stay
-green temporarily, add `--airflow-baseline-xfail=prior-live.json`; known regressions become
-non-strict xfails and repaired tests surface as XPASS. A test's own xfail marker still wins.
+In a plain smoke run, `test_dag_bag_integrity` reports a single pass/fail outcome across your entire Dag folder -- once one Dag file fails to import on Airflow 3, a second broken file would be hidden behind the same failing node ID.
 
-Commit or retain the baseline where both environments can read it. Do not trust an interrupted
-recording by default: incomplete artifacts are rejected unless you opt in explicitly. The
-[migration artifact reference](../reference/migration.md) defines the file schema, comparison
-categories, selectors, and incomplete-artifact controls.
+Whenever `--airflow-record` or `--airflow-baseline` is active alongside `--airflow-smoke` (and `test_dag_bag_integrity` is not disabled), `painbox` automatically synthesizes one `<relpath>::smoke::dag-import` item per `.py` and `.zip` file in your Dag folder, anchored relative to your repository root (for example, `dags/orders.py::smoke::dag-import`). Because the relative path matches across `.venv-af2` and `.venv-af3`, every newly broken Dag file shows up individually in the `regression` bucket.
 
-## Driving both families in one run
+### Gating family-specific tests
 
-One environment cannot install both Airflow families. Use the console script to provision two
-disposable, constraints-correct environments and run the record/compare sequence:
+Some tests intentionally target Airflow 2-only or Airflow 3-only APIs (such as `run_task`, `cap_structlog`, or legacy Airflow 2 plugins). Mark them with `@pytest.mark.requires_airflow2` or `@pytest.mark.requires_airflow3`:
 
-```console
-uv tool install pytest-airflow-in-a-box
-airflow-migration-diff --project-dir . -- -k "not slow"
+```python
+import pytest
+from airflow.utils.state import TaskInstanceState
+
+from painbox.types import RunTask
+
+
+@pytest.mark.requires_airflow3
+def test_task_sdk_runner(run_task: RunTask) -> None:
+    from airflow.providers.standard.operators.empty import EmptyOperator
+
+    result = run_task(EmptyOperator(task_id="noop"))
+    assert result.state == TaskInstanceState.SUCCESS
 ```
 
-Arguments after `--` reach both pytest runs. Tests marked `requires_airflow2` or
-`requires_airflow3` are classified as gated rather than regressions.
+`painbox` records a semantic `gated` flag on each outcome entry. Tests gated on either side land in the `gated` bucket rather than polluting `regression` or `fixed`.
 
-Provisioning requires `uv`, network access, and two fresh Airflow installations. The script
-handles the mutually exclusive family extras, Airflow 2's two-pass pytest installation, and
-each 2.x release's Python ceiling. It exits `0` when no regressions remain, `1` when regressions
-exist, and `2` when provisioning, execution, or artifact loading fails. Ordinary test failures
-are comparison data, not orchestration failures.
+### Iterating and keeping CI green while burning down regressions
 
-The default `--plugin-spec` is the plugin version that installed the script. For an unreleased
-checkout, pass a released version, VCS reference, or local path explicitly. See
-[orchestrator options](../reference/migration.md#orchestrator-options) to pin releases,
-interpreters, artifact paths, or the scratch directory.
+Use three companion options on top of `--airflow-baseline`:
 
-## Running both families in CI
+- **Focus on regressions or fixes (`--airflow-baseline-select`).** Pass `--airflow-baseline-select=passing` to run only tests that passed on Airflow 2 (every possible regression), `--airflow-baseline-select=failing` to rerun tests that failed on Airflow 2 (candidates for `fixed`), or `--airflow-baseline-select=new` to run only newly added tests:
 
-The bundled action provides `uv` and exposes `airflow-migration-diff` through `venv-path`:
+  ```console
+  .venv-af3/bin/pytest --airflow-smoke \
+    --airflow-baseline=baseline-af2.json \
+    --airflow-baseline-select=passing
+  ```
 
-```yaml
-- uses: actions/checkout@v7
-- uses: nredd/pytest-airflow-in-a-box/action@v0
-  id: airflow-env
-  with:
-    airflow-version: "3.3.1"
-    python-version: "3.13"
+- **Track known regressions as non-strict `xfail` (`--airflow-baseline-xfail`).** Record your initial Airflow 3 run to `prior-af3.json`, then pass it to `--airflow-baseline-xfail`:
 
-- run: ${{ steps.airflow-env.outputs.venv-path }}/bin/airflow-migration-diff --project-dir .
+  ```console
+  .venv-af3/bin/pytest --airflow-smoke --airflow-record=prior-af3.json
+  .venv-af3/bin/pytest --airflow-smoke \
+    --airflow-baseline=baseline-af2.json \
+    --airflow-baseline-xfail=prior-af3.json
+  ```
+
+  Any test that passed in `baseline-af2.json` and failed, errored, or xfailed in `prior-af3.json` is automatically marked `@pytest.mark.xfail(strict=False)` (unless it already carries a user `xfail` marker). New regressions still fail the build immediately; when a known regression starts passing (`XPASS`), the terminal summary prints it and prompts you to re-record `prior-af3.json`.
+
+- **Allowing incomplete artifacts (`--airflow-baseline-allow-incomplete`).** If a recording session was interrupted (`KeyboardInterrupt`) or hit an `INTERNAL_ERROR`, `painbox` stamps `complete: false` in the JSON artifact and refuses to compare against it by default. Pass `--airflow-baseline-allow-incomplete` (or set `airflow_baseline_allow_incomplete = true` in pytest config) to accept an incomplete baseline or prior-live artifact explicitly.
+
+### Keep `@pytest.mark.parametrize` IDs stable
+
+Outcome comparison matches node IDs strictly by exact string -- there is no fuzzy matching (only xdist `@group` suffixes are stripped and bundled smoke catalog checks are normalized to `smoke::<check>`). Always supply deterministic string `ids=` on parametrized tests whose inputs are objects, datetimes, or paths whose default repr could differ between Airflow 2 and Airflow 3:
+
+```python
+import pytest
+
+
+@pytest.mark.parametrize(
+    ("schedule", "expected_cron"),
+    [
+        pytest.param("@daily", "0 0 * * *", id="daily"),
+        pytest.param("@hourly", "0 * * * *", id="hourly"),
+    ],
+)
+def test_schedule_presets(schedule: str, expected_cron: str) -> None:
+    assert schedule and expected_cron
 ```
 
-The action's Airflow version hosts the script; `--airflow2-version` and
-`--airflow3-version` select the two releases being compared. Without the action, install the
-tool with `uv` and run the same command.
+Without stable IDs, a renamed node ID appears as a `missing` + `new` pair rather than matching across runs.
 
-Run Ruff and migration-strict on every push. Schedule the two-family diff nightly or on demand,
-because it creates both environments from scratch. See
-[GitHub Actions and reports](ci/github-action.md) for action inputs and report artifacts.
+## The seven comparison buckets
+
+`--airflow-baseline` (and `painbox.baseline.compute_categories`) classifies every node ID across the baseline and live artifacts into one of seven mutually exclusive buckets. Each recorded `outcome` projects to **pass** (`passed`, `xpassed`), **fail** (`failed`, `error`, `xfailed`), or **neutral** (non-gated `skipped`):
+
+| Bucket | Meaning |
+| --- | --- |
+| `regression` | Passed in the baseline and failed, errored, or xfailed live (neither side family-gated). |
+| `fixed` | Failed, errored, or xfailed in the baseline and passed live (neither side family-gated). |
+| `broken_on_both` | Failed on both sides, or failed on one side and neutral (`skipped`) on the other. |
+| `still_passing` | Passed on both sides, neutral on both sides, or passed on one side and neutral on the other. |
+| `gated` | Present in both artifacts and family-gated (`requires_airflow2` / `requires_airflow3`) on the baseline side, the live side, or both. Takes priority over pass/fail projection. |
+| `missing` | Present in the baseline artifact but not collected in the live run. |
+| `new` | Collected in the live run but absent from the baseline artifact. |
+
+## Schema-v1 JSON artifact overview
+
+`--airflow-record=PATH` writes indented, key-sorted JSON conforming to `schema_version: 1`:
+
+```json
+{
+  "airflow_family": "apache-airflow",
+  "airflow_version": "2.11.2",
+  "complete": true,
+  "created_at": "2026-06-01T12:00:00+00:00",
+  "outcomes": {
+    "dags/orders.py::smoke::dag-import": {
+      "duration": 0.041,
+      "gated": false,
+      "outcome": "passed",
+      "phase": null
+    },
+    "tests/test_orders.py::test_transform": {
+      "duration": 0.128,
+      "gated": false,
+      "outcome": "error",
+      "phase": "setup"
+    }
+  },
+  "plugin_version": "0.13.1",
+  "pytest_version": "8.3.5",
+  "python_version": "3.12.9",
+  "schema_version": 1
+}
+```
+
+Each entry under `outcomes` records:
+
+- `outcome` -- one of `passed`, `failed`, `error`, `skipped`, `xfailed`, `xpassed`.
+- `phase` -- `"setup"` or `"teardown"` if and only if `outcome` is `"error"`, otherwise `null` (call-phase exceptions are always `"failed"`).
+- `gated` -- `true` when `requires_airflow2` or `requires_airflow3` gated the test in the recording environment.
+- `duration` -- sum of phase durations in seconds.
+
+For programmatic loading, writing, and diffing of artifacts in custom CI scripts, see `painbox.artifact` (`Artifact`, `Outcome`, `OutcomeEntry`, `load_artifact`, `write_artifact`) and `painbox.baseline` (`CategoryBuckets`, `compute_categories`) in [Python API and matchers](../reference/python-api.md).

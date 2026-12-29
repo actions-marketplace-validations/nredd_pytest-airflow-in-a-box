@@ -14,6 +14,7 @@ References:
 
 from __future__ import annotations
 
+from datetime import UTC
 from importlib import import_module
 from typing import Any
 
@@ -40,7 +41,7 @@ def test_classic_operator_runs_to_success(dag_maker) -> None:
     """Run one classic `PythonOperator` through `dag_maker.run_ti`.
 
     Parameters:
-        dag_maker: pytest_airflow_in_a_box.types.DagMaker building the Dag under test.
+        dag_maker: painbox.types.DagMaker building the Dag under test.
     """
 
     python_operator = _symbol("airflow.operators.python", "PythonOperator")
@@ -60,7 +61,7 @@ def test_taskflow_xcom_flows_between_tasks(dag_maker) -> None:
     """Pass an XCom between two `airflow.decorators` TaskFlow tasks.
 
     Parameters:
-        dag_maker: pytest_airflow_in_a_box.types.DagMaker building the Dag under test.
+        dag_maker: painbox.types.DagMaker building the Dag under test.
     """
 
     task = _symbol("airflow.decorators", "task")
@@ -95,7 +96,7 @@ def test_dynamic_task_mapping_expands_and_runs(dag_maker) -> None:
     `is_mapped`); a literal-length `expand` would mask it via `verify_integrity`.
 
     Parameters:
-        dag_maker: pytest_airflow_in_a_box.types.DagMaker building the Dag under test.
+        dag_maker: painbox.types.DagMaker building the Dag under test.
     """
 
     task = _symbol("airflow.decorators", "task")
@@ -125,7 +126,7 @@ def test_execution_date_context_is_populated(dag_maker) -> None:
     """Expose the 2.x logical/execution date through the rendered task context.
 
     Parameters:
-        dag_maker: pytest_airflow_in_a_box.types.DagMaker building the Dag under test.
+        dag_maker: painbox.types.DagMaker building the Dag under test.
     """
 
     python_operator = _symbol("airflow.operators.python", "PythonOperator")
@@ -153,42 +154,17 @@ def test_run_after_is_rejected_loudly(dag_maker) -> None:
     """Reject the 3.x-only `run_after` kwarg instead of silently changing semantics.
 
     Parameters:
-        dag_maker: pytest_airflow_in_a_box.types.DagMaker building the Dag under test.
+        dag_maker: painbox.types.DagMaker building the Dag under test.
     """
 
     python_operator = _symbol("airflow.operators.python", "PythonOperator")
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     with dag_maker("airflow2_run_after"):
         python_operator(task_id="noop", python_callable=lambda: None)
 
     with pytest.raises(ValueError, match=r"no 2\.x equivalent"):
-        dag_maker.create_dagrun(run_after=datetime(2021, 5, 5, tzinfo=timezone.utc))
-
-
-def test_declared_params_reject_a_bad_pinned_case(dag_maker) -> None:
-    """Validate pinned params against the 2.x `airflow.models.param` schema.
-
-    Parameters:
-        dag_maker: pytest_airflow_in_a_box.types.DagMaker building the Dag under test.
-    """
-
-    param = _symbol("airflow.models.param", "Param")
-    python_operator = _symbol("airflow.operators.python", "PythonOperator")
-
-    from pytest_airflow_in_a_box._compat.params import ParamsCaseError, validate_dag_params
-
-    with dag_maker(
-        "airflow2_params",
-        params={"retries": param(1, type="integer", minimum=0)},
-    ) as dag:
-        python_operator(task_id="noop", python_callable=lambda: None)
-
-    validate_dag_params(dag, {"retries": 3})
-    with pytest.raises(ParamsCaseError, match="rejected the pinned params"):
-        validate_dag_params(dag, {"retries": "not-a-number"})
-    with pytest.raises(ParamsCaseError, match="declares no params"):
-        validate_dag_params(dag, {"undeclared": True})
+        dag_maker.create_dagrun(run_after=datetime(2021, 5, 5, tzinfo=UTC))
 
 
 def test_harness_kwargs_route_to_persistence(dag_maker, session) -> None:
@@ -199,7 +175,7 @@ def test_harness_kwargs_route_to_persistence(dag_maker, session) -> None:
     family, which predates bundles.
 
     Parameters:
-        dag_maker: pytest_airflow_in_a_box.types.DagMaker building the Dag under test.
+        dag_maker: painbox.types.DagMaker building the Dag under test.
         session: sqlalchemy.orm.Session borrowed by the Dag context.
     """
 

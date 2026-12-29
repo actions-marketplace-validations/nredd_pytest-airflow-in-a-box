@@ -18,8 +18,10 @@ from typing import Any, NamedTuple
 
 import pytest
 
-from pytest_airflow_in_a_box._compat import executor as compat_executor
-from pytest_airflow_in_a_box._compat.executor import (
+from painbox._compat import executor as compat_executor
+from painbox._compat import taskrun as compat_taskrun
+from painbox._compat.capabilities import TaskInstanceStorage
+from painbox._compat.executor import (
     ExecutorRunError,
     bundle_overrides,
     executor_runtime,
@@ -163,7 +165,7 @@ def test_bundle_overrides_appends_to_the_configured_bundle_list(tmp_path: Path) 
         tmp_path: pathlib.Path containing the Dag folder.
     """
 
-    from pytest_airflow_in_a_box.config import airflow_config
+    from painbox.config import airflow_config
 
     theirs = {"name": "theirs", "classpath": "x.Y", "kwargs": {}}
     with airflow_config({compat_executor.BUNDLE_CONFIG_OPTION: json.dumps([theirs])}):
@@ -182,7 +184,7 @@ def test_bundle_overrides_replaces_its_own_earlier_entry(tmp_path: Path) -> None
         tmp_path: pathlib.Path containing the Dag folder.
     """
 
-    from pytest_airflow_in_a_box.config import airflow_config
+    from painbox.config import airflow_config
 
     stale = {"name": "ours", "classpath": "x.Y", "kwargs": {"path": "/stale"}}
     with airflow_config({compat_executor.BUNDLE_CONFIG_OPTION: json.dumps([stale])}):
@@ -432,7 +434,7 @@ def test_executor_runtime_refuses_an_executor_with_a_broken_class_shape(
         tmp_path: pathlib.Path containing the Dag folder.
     """
 
-    from pytest_airflow_in_a_box.components import ComponentContractError
+    from painbox.components import ComponentContractError
 
     def build() -> Any:
         """Build an executor missing both required overrides.
@@ -606,3 +608,45 @@ def test_draining_events_ignores_another_instances_outcome() -> None:
     instance: Any = _FakeInstance(["queued"])
 
     assert compat_executor._drain_events(executor, instance) is None
+
+
+@pytest.mark.parametrize(
+    ("storage", "start_date", "expected"),
+    [
+        (TaskInstanceStorage.PER_ATTEMPT, None, 2),
+        (TaskInstanceStorage.PER_ATTEMPT, "started", 3),
+        (TaskInstanceStorage.SINGLE_ROW, None, 3),
+    ],
+)
+def test_queueing_keeps_the_number_of_an_unstarted_successor(
+    monkeypatch: pytest.MonkeyPatch,
+    storage: TaskInstanceStorage,
+    start_date: str | None,
+    expected: int,
+) -> None:
+    """Leave the `try_number` a per-attempt retry or clear already assigned.
+
+    Parameters:
+        monkeypatch: pytest.MonkeyPatch replacing capabilities and the workload factory.
+        storage: TaskInstanceStorage the resolved release reports.
+        start_date: str | None standing in for the attempt's recorded start.
+        expected: int naming the attempt number after queueing.
+    """
+
+    from airflow.executors import workloads
+
+    monkeypatch.setattr(
+        compat_taskrun,
+        "resolve_capabilities",
+        lambda: SimpleNamespace(task_instance_storage=storage),
+    )
+    monkeypatch.setattr(workloads.ExecuteTask, "make", lambda *_args, **_kwargs: object())
+    executor: Any = SimpleNamespace(jwt_generator=None, queue_workload=lambda *_a, **_k: None)
+    instance: Any = SimpleNamespace(try_number=2, start_date=start_date, state=None)
+    session: Any = SimpleNamespace(commit=lambda: None)
+
+    compat_executor._queue(
+        executor, instance, session, dag_rel_path=Path("etl.py"), bundle_name="ours"
+    )
+
+    assert instance.try_number == expected

@@ -3,7 +3,7 @@
 `CHANGELOG.md`'s `[Unreleased]` section used to be edited directly by every PR, which
 meant unrelated PRs constantly conflicted on the same lines. Instead, each PR that changes
 `src/` or `tests/` adds one fragment file here; `towncrier` assembles them into
-`CHANGELOG.md` at release time (`make release`).
+`CHANGELOG.md` at release-prep time (`scripts/cut_release.py`).
 
 ## Naming
 
@@ -25,8 +25,8 @@ Multi-sentence entries are fine; write them as they should read in `CHANGELOG.md
 ## When a fragment isn't needed
 
 A PR that only touches docs, CI, or dev tooling (no `src/`/`tests/` change) doesn't need
-one -- the `changelog-fragment-required` prek hook (`uv run towncrier check`) only blocks
-when a change is detected with no matching fragment.
+one -- the `changelog-fragment-required` prek hook checks for an added fragment when
+source or tests change, then validates the complete fragment set with a towncrier draft.
 
 ## Preview
 

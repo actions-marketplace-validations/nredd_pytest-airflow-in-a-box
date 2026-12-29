@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import importlib
-from datetime import datetime, timezone
-from types import SimpleNamespace
+import sys
+from datetime import UTC, datetime
+from types import ModuleType, SimpleNamespace
 from typing import Any, cast
+from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
-from pytest_airflow_in_a_box._compat import dag as dag_compat
-from pytest_airflow_in_a_box._compat import registry
-from pytest_airflow_in_a_box._compat.capabilities import (
+from painbox._compat import dag as dag_compat
+from painbox._compat import registry
+from painbox._compat.capabilities import (
     AirflowFamily,
+    MappedExpansion,
     SecretsResolution,
     TimezoneLocation,
 )
-from pytest_airflow_in_a_box._compat.dag import (
+from painbox._compat.dag import (
     DagCleanupError,
     DagPersistenceError,
     DagPersistenceRecord,
@@ -829,8 +833,8 @@ def test_legacy_refresh_and_explicit_data_interval(monkeypatch: pytest.MonkeyPat
             # Real datetimes, not opaque objects: the run-after default is now the
             # explicit interval's end and goes through `coerce_datetime`.
             "data_interval": (
-                datetime(2016, 1, 1, tzinfo=timezone.utc),
-                datetime(2016, 1, 2, tzinfo=timezone.utc),
+                datetime(2016, 1, 1, tzinfo=UTC),
+                datetime(2016, 1, 2, tzinfo=UTC),
             ),
         },
     )
@@ -860,15 +864,24 @@ def test_mapped_expansion_is_a_noop_for_regular_tasks() -> None:
 def test_mapped_expansion_commits_scheduler_instances(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Expand a mapped scheduler task and commit its generated instances."""
+    """Expand a mapped scheduler task through `TaskMap` before Airflow 3.4.
 
-    from airflow.models.taskmap import TaskMap
+    Parameters:
+        monkeypatch: pytest.MonkeyPatch installing capabilities and the `TaskMap` double.
+    """
 
     calls: list[tuple[Any, str, Any]] = []
+    taskmap = ModuleType("airflow.models.taskmap")
+    taskmap.__dict__["TaskMap"] = SimpleNamespace(
+        expand_mapped_task=lambda task, run_id, *, session: calls.append((task, run_id, session))
+    )
+    monkeypatch.setitem(sys.modules, "airflow.models.taskmap", taskmap)
     monkeypatch.setattr(
-        TaskMap,
-        "expand_mapped_task",
-        lambda task, run_id, *, session: calls.append((task, run_id, session)),
+        dag_compat,
+        "resolve_capabilities",
+        lambda: SimpleNamespace(
+            family=AirflowFamily.V3, mapped_expansion=MappedExpansion.TASK_MAP
+        ),
     )
     task = SimpleNamespace(is_mapped=True)
     session: Any = _Session()
@@ -879,8 +892,44 @@ def test_mapped_expansion_commits_scheduler_instances(
     assert session.commits == 1
 
 
+@pytest.mark.parametrize("persisted", [False, True])
+def test_mapped_expansion_expands_from_the_first_task_instance(
+    monkeypatch: pytest.MonkeyPatch, persisted: bool
+) -> None:
+    """Expand through the task instance on Airflow 3.4, tolerating no rows.
+
+    Parameters:
+        monkeypatch: pytest.MonkeyPatch installing capabilities and the model double.
+        persisted: bool indicating whether the run has a task instance to expand.
+    """
+
+    calls: list[Any] = []
+    first = SimpleNamespace(task=None, expand_mapped_task=lambda *, session: calls.append(session))
+    taskinstance = ModuleType("airflow.models.taskinstance")
+    taskinstance.__dict__["TaskInstance"] = SimpleNamespace(map_index=0)
+    monkeypatch.setitem(sys.modules, "airflow.models.taskinstance", taskinstance)
+    monkeypatch.setattr(
+        dag_compat,
+        "resolve_capabilities",
+        lambda: SimpleNamespace(
+            family=AirflowFamily.V3, mapped_expansion=MappedExpansion.TASK_INSTANCE
+        ),
+    )
+    monkeypatch.setattr("sqlalchemy.select", MagicMock())
+    session = MagicMock()
+    session.scalars.return_value.first.return_value = first if persisted else None
+    task = SimpleNamespace(is_mapped=True, dag_id="mapped_dag", task_id="mapped")
+
+    dag_compat.expand_mapped_task_instances(task, "mapped_run", session)
+
+    assert calls == ([session] if persisted else [])
+    assert first.task is (task if persisted else None)
+    session.commit.assert_called_once()
+
+
 # ---------------------------------------------------------------------------
 # is_custom_timetable_instance (#114)
+# Constructor casts keep identity-only doubles deliberately short of the scheduling protocol.
 # ---------------------------------------------------------------------------
 
 
@@ -892,7 +941,7 @@ def test_custom_timetable_predicate_accepts_a_custom_instance() -> None:
     class _CustomTimetable(Timetable):
         """Minimal custom timetable; only its MRO and module matter here."""
 
-    assert dag_compat.is_custom_timetable_instance(_CustomTimetable())
+    assert dag_compat.is_custom_timetable_instance(cast("Any", _CustomTimetable)())
 
 
 def test_custom_timetable_predicate_rejects_non_timetable_schedules() -> None:
@@ -937,7 +986,7 @@ def test_custom_timetable_predicate_short_circuits_on_the_2x_family(
     class _CustomTimetable(Timetable):
         """Minimal custom timetable; would register on the 3.x family."""
 
-    instance = _CustomTimetable()
+    instance = cast("Any", _CustomTimetable)()
     assert dag_compat.is_custom_timetable_instance(instance)
 
     monkeypatch.setattr(
@@ -957,7 +1006,7 @@ def test_custom_schedule_timetables_collects_a_direct_custom_instance() -> None:
     class _CustomTimetable(Timetable):
         """Minimal custom timetable; only its MRO and module matter here."""
 
-    instance = _CustomTimetable()
+    instance = cast("Any", _CustomTimetable)()
 
     assert dag_compat.custom_schedule_timetables(instance) == (instance,)
 
@@ -977,7 +1026,7 @@ def test_custom_schedule_timetables_collects_a_nested_custom_instance() -> None:
     class _CustomTimetable(Timetable):
         """Minimal custom timetable; only its MRO and module matter here."""
 
-    inner = _CustomTimetable()
+    inner = cast("Any", _CustomTimetable)()
     # `cast` because `AssetOrTimeSchedule` annotates `assets` with the serialized
     # asset type; the authoring-time SDK `Asset` is converted at runtime.
     wrapper = AssetOrTimeSchedule(
@@ -1042,7 +1091,7 @@ def test_custom_schedule_timetables_short_circuits_on_the_2x_family(
     )
 
     assert dag_compat.custom_schedule_timetables(_CustomTimetable) == ()
-    assert dag_compat.custom_schedule_timetables(_CustomTimetable()) == ()
+    assert dag_compat.custom_schedule_timetables(cast("Any", _CustomTimetable)()) == ()
 
 
 def test_custom_timetable_predicate_matches_upstream_exemption_exactly() -> None:
@@ -1061,8 +1110,8 @@ def test_custom_timetable_predicate_matches_upstream_exemption_exactly() -> None
 
     _ExampleDagsShapedTimetable.__module__ = "airflow.example_dags.plugins.workday"
 
-    assert dag_compat.is_custom_timetable_instance(_ExampleDagsShapedTimetable())
-    assert dag_compat.custom_schedule_timetables(_ExampleDagsShapedTimetable()) != ()
+    assert dag_compat.is_custom_timetable_instance(cast("Any", _ExampleDagsShapedTimetable)())
+    assert dag_compat.custom_schedule_timetables(cast("Any", _ExampleDagsShapedTimetable)()) != ()
 
 
 def test_time_restriction_type_resolves_the_installed_class() -> None:
@@ -1137,12 +1186,24 @@ class _BundleSession(_Session):
         self.added: list[Any] = []
 
     def get(self, _model: Any, _name: str) -> Any | None:
-        """Answer the absence check from the configured state."""
+        """Answer the absence check from the configured state.
+
+        Parameters:
+            _model: Any ORM model class queried by the caller.
+            _name: str primary-key name looked up in the metadata session.
+
+        Returns:
+            Any | None sentinel object when `existing` is True, else None.
+        """
 
         return object() if self.existing else None
 
     def add(self, row: Any) -> None:
-        """Record one staged bundle row."""
+        """Record one staged bundle row.
+
+        Parameters:
+            row: Any bundle row staged for commit.
+        """
 
         self.added.append(row)
 
@@ -1156,7 +1217,11 @@ class _BundleSession(_Session):
 
 
 def test_ensure_shared_bundle_inserts_when_absent(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Insert and commit the shared row exactly once, then close the session."""
+    """Insert and commit the shared row exactly once, then close the session.
+
+    Parameters:
+        monkeypatch: pytest.MonkeyPatch replacing `open_dag_session`.
+    """
 
     session = _BundleSession()
     monkeypatch.setattr(dag_compat, "open_dag_session", lambda _name: session)
@@ -1169,7 +1234,11 @@ def test_ensure_shared_bundle_inserts_when_absent(monkeypatch: pytest.MonkeyPatc
 
 
 def test_ensure_shared_bundle_returns_on_present_row(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stage nothing when the shared row already exists."""
+    """Stage nothing when the shared row already exists.
+
+    Parameters:
+        monkeypatch: pytest.MonkeyPatch replacing `open_dag_session`.
+    """
 
     session = _BundleSession(existing=True)
     monkeypatch.setattr(dag_compat, "open_dag_session", lambda _name: session)
@@ -1184,9 +1253,11 @@ def test_ensure_shared_bundle_returns_on_present_row(monkeypatch: pytest.MonkeyP
 def test_ensure_shared_bundle_absorbs_the_concurrent_insert_race(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Treat a concurrent worker's UNIQUE violation as the goal state."""
+    """Treat a concurrent worker's UNIQUE violation as the goal state.
 
-    from sqlalchemy.exc import IntegrityError
+    Parameters:
+        monkeypatch: pytest.MonkeyPatch replacing `open_dag_session`.
+    """
 
     session = _BundleSession(
         commit_error=IntegrityError("INSERT INTO dag_bundle", None, Exception("duplicate"))
@@ -1202,7 +1273,11 @@ def test_ensure_shared_bundle_absorbs_the_concurrent_insert_race(
 def test_ensure_shared_bundle_wraps_unexpected_failures(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Name the operation and retain the cause for any non-race failure."""
+    """Name the operation and retain the cause for any non-race failure.
+
+    Parameters:
+        monkeypatch: pytest.MonkeyPatch replacing `open_dag_session`.
+    """
 
     failure = RuntimeError("bundle table is broken")
     session = _BundleSession(commit_error=failure)

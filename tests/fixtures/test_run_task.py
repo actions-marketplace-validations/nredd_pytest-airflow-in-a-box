@@ -15,8 +15,8 @@ import pytest
 from airflow.sdk import DAG, BaseHook, BaseOperator, Variable
 from airflow.utils.state import TaskInstanceState
 
-from pytest_airflow_in_a_box.fixtures.dag import _default_dag_id
-from pytest_airflow_in_a_box.types import RunTask
+from painbox.fixtures.dag import _default_dag_id
+from painbox.types import RunTask
 
 DERIVED_DAG_ID_PATTERN = re.compile(r"^[\w.-]+-[0-9a-f]{16}$")
 
@@ -109,6 +109,31 @@ def test_run_task_serves_seeded_variables(run_task: RunTask) -> None:
 
     assert result.state == TaskInstanceState.SUCCESS
     assert result.xcoms["return_value"] == "42"
+
+
+def test_run_task_isolates_cached_variables(
+    run_task: RunTask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep cached variables from one task call out of the next.
+
+    Parameters:
+        run_task: RunTask fixture executing the operator with seeded variables.
+        monkeypatch: pytest.MonkeyPatch enabling Airflow's secrets cache.
+    """
+
+    SecretCache = pytest.importorskip("airflow.sdk.execution_time.cache").SecretCache
+
+    monkeypatch.setenv("AIRFLOW__SECRETS__USE_CACHE", "true")
+    SecretCache.reset()
+    SecretCache.init()
+    operator = _build(VariableOperator, "run_task_cached_variables")
+    try:
+        first = run_task(operator, variables={"answer": "first"})
+        second = run_task(operator, variables={"answer": "second"})
+        assert first.xcoms["return_value"] == "first"
+        assert second.xcoms["return_value"] == "second"
+    finally:
+        SecretCache.reset()
 
 
 def test_run_task_serves_seeded_connections(run_task: RunTask) -> None:

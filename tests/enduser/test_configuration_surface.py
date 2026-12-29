@@ -7,9 +7,8 @@ family-independent -- they read pytest configuration and the plugin's own bootst
 touch neither the metadata database nor any versioned Airflow internal -- so nothing here is
 gated behind `requires_airflow3`.
 
-This repo deliberately ships no pytest ini section of its own (`defaults.py` supplies zero-ini
-defaults), so the declarative half is exercised through a nested session with a real ini file
-rather than by declaring overrides here.
+The declarative half is exercised through a nested session with a real ini file
+rather than by declaring overrides in this repo's own config.
 
 References:
     https://github.com/nredd/pytest-airflow-in-a-box/issues/202
@@ -22,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from piab.types import AirflowConfigure
+from painbox.types import AirflowConfigure
 
 pytestmark = pytest.mark.compat
 
@@ -74,9 +73,9 @@ def test_airflow_configure_applies_a_runtime_batch(
     an option with real behavior would silently reconfigure every later test in the worker.
     """
 
-    airflow_configure({("pytest_airflow_in_a_box", "probe"): "applied"})
+    airflow_configure({("painbox", "probe"): "applied"})
 
-    assert os.environ["AIRFLOW__PYTEST_AIRFLOW_IN_A_BOX__PROBE"] == "applied"
+    assert os.environ["AIRFLOW__PAINBOX__PROBE"] == "applied"
     with pytest.raises(pytest.UsageError):
         airflow_configure({("core", "bad__key"): "1"})
 

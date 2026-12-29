@@ -9,8 +9,8 @@ from typing import Any
 
 import pytest
 
-from pytest_airflow_in_a_box import doctor
-from pytest_airflow_in_a_box._compat.capabilities import (
+from painbox import doctor
+from painbox._compat.capabilities import (
     AirflowCapabilities,
     AirflowCompatibilityError,
     AirflowFamily,
@@ -20,16 +20,17 @@ from pytest_airflow_in_a_box._compat.capabilities import (
     DagBagLocation,
     DagRunInterface,
     ExecutorContract,
-    ParamsLocation,
+    MappedExpansion,
     PluginsManagerShape,
     SecretsResolution,
     SharedModuleLoading,
     TaskInstanceRunner,
+    TaskInstanceStorage,
     TimezoneLocation,
 )
-from pytest_airflow_in_a_box.airflow_cfg import sqlite_url
-from pytest_airflow_in_a_box.bootstrap import STATE_VERSION, BootstrapState
-from pytest_airflow_in_a_box.certification import LAST_CERTIFIED_VERSION
+from painbox.airflow_cfg import sqlite_url
+from painbox.bootstrap import STATE_VERSION, BootstrapState
+from painbox.certification import LAST_CERTIFIED_VERSION
 
 CAPABILITIES = AirflowCapabilities(
     release=(3, 3, 0),
@@ -45,7 +46,6 @@ CAPABILITIES = AirflowCapabilities(
     has_dag_versioning=True,
     dagrun_interface=DagRunInterface.LOGICAL_DATE,
     api_surface=ApiSurface.API_SERVER,
-    params_location=ParamsLocation.SDK,
     timezone_location=TimezoneLocation.SDK,
     secrets_resolution=SecretsResolution.SUPERVISOR_COMMS,
     max_python=None,
@@ -54,6 +54,8 @@ CAPABILITIES = AirflowCapabilities(
     executor_contract=ExecutorContract.V3_3,
     sdk_listener_manager_available=True,
     task_instance_mutation_hook_supports_dag_run=True,
+    task_instance_storage=TaskInstanceStorage.SINGLE_ROW,
+    mapped_expansion=MappedExpansion.TASK_MAP,
     plugins_manager=PluginsManagerShape.CACHED_FUNCTIONS,
     shared_module_loading=SharedModuleLoading.DUPLICATED,
 )
@@ -100,10 +102,6 @@ def _state(
         sql_alchemy_conn=sql_alchemy_conn or sqlite_url(root / "airflow.db"),
         db_backend=db_backend,
         family=family,
-        executor="",
-        xcom_backend="",
-        secrets_backend="",
-        secrets_backend_kwargs="",
     )
 
 
@@ -349,7 +347,7 @@ def test_version_section_reports_versions_and_capabilities(
 
     lines = doctor._version_section()
 
-    assert any(line.startswith("- `pytest-airflow-in-a-box`: `") for line in lines)
+    assert any(line.startswith("- `painbox`: `") for line in lines)
     assert any(line.startswith("- `pytest`: `") for line in lines)
     assert any(line.startswith("- Python: `") for line in lines)
     assert "- Apache Airflow: `3.3.0`" in lines
@@ -511,21 +509,24 @@ def test_covering_source_skips_the_empty_filterless_form(tmp_path: Path) -> None
     assert covering is None
 
 
-def test_coverage_section_reports_folders_and_missing_pytest_cov(
+def test_coverage_section_reports_the_folder_and_missing_pytest_cov(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Render the resolved folders and flag an absent `pytest-cov` install."""
+    """Render the resolved folder and flag an absent `pytest-cov` install.
+
+    Parameters:
+        monkeypatch: pytest.MonkeyPatch pinning the resolved Dag folder.
+        tmp_path: pathlib.Path containing the fabricated scratch and repository paths.
+    """
 
     state = _state(tmp_path / "scratch")
     dag_folder = tmp_path / "repo" / "dags"
     monkeypatch.setattr(doctor, "_dag_folder", lambda _config: dag_folder)
-    monkeypatch.setattr(doctor, "collection_folder", lambda _config: None)
     config = _coverage_config(tmp_path)
 
     lines = doctor._coverage_section(config, state)
 
     assert f"- Dag folder: `{dag_folder}`" in lines
-    assert any("Collection folder: not configured" in line for line in lines)
     assert any("`pytest-cov`: not installed" in line for line in lines)
 
 
@@ -536,45 +537,11 @@ def test_coverage_section_reports_inactive_pytest_cov(
 
     state = _state(tmp_path / "scratch")
     monkeypatch.setattr(doctor, "_dag_folder", lambda _config: tmp_path / "dags")
-    monkeypatch.setattr(doctor, "collection_folder", lambda _config: None)
     config = _coverage_config(tmp_path, cov_source=[], has_cov_plugin=False)
 
     lines = doctor._coverage_section(config, state)
 
     assert any("installed but inactive" in line for line in lines)
-
-
-def test_coverage_section_reports_a_misconfigured_collection_folder(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Degrade a broken collection-folder configuration to a bullet, never a crash."""
-
-    state = _state(tmp_path / "scratch")
-    error = pytest.UsageError("Dag collection folder is not a directory: 'missing'")
-
-    def _raise(_config: Any) -> Path | None:
-        """Simulate a configured collection folder that does not exist.
-
-        Parameters:
-            _config: Any standing in for the unused pytest configuration.
-
-        Returns:
-            pathlib.Path | None, never reached.
-
-        Raises:
-            pytest.UsageError: Always, simulating the misconfiguration.
-        """
-
-        raise error
-
-    monkeypatch.setattr(doctor, "_dag_folder", lambda _config: tmp_path / "dags")
-    monkeypatch.setattr(doctor, "collection_folder", _raise)
-    config = _coverage_config(tmp_path)
-
-    lines = doctor._coverage_section(config, state)
-
-    assert any("Collection folder: MISCONFIGURED" in line and str(error) in line for line in lines)
-    assert any("`pytest-cov`" in line for line in lines)
 
 
 def test_coverage_section_reports_a_no_cov_disabled_run(
@@ -584,7 +551,6 @@ def test_coverage_section_reports_a_no_cov_disabled_run(
 
     state = _state(tmp_path / "scratch")
     monkeypatch.setattr(doctor, "_dag_folder", lambda _config: tmp_path / "dags")
-    monkeypatch.setattr(doctor, "collection_folder", lambda _config: None)
     config = _coverage_config(tmp_path, cov_source=["dags"], has_cov_plugin=True, no_cov=True)
 
     lines = doctor._coverage_section(config, state)
@@ -600,7 +566,6 @@ def test_coverage_section_flags_the_scratch_fallback_folder(
 
     state = _state(tmp_path / "scratch")
     monkeypatch.setattr(doctor, "_dag_folder", lambda _config: state.dags_folder)
-    monkeypatch.setattr(doctor, "collection_folder", lambda _config: None)
     config = _coverage_config(tmp_path, cov_source=["dags"], has_cov_plugin=True)
 
     lines = doctor._coverage_section(config, state)
@@ -618,12 +583,10 @@ def test_coverage_section_reports_a_covered_dag_folder(
     state = _state(tmp_path / "scratch")
     dag_folder = tmp_path / "repo" / "dags"
     monkeypatch.setattr(doctor, "_dag_folder", lambda _config: dag_folder)
-    monkeypatch.setattr(doctor, "collection_folder", lambda _config: dag_folder)
     config = _coverage_config(tmp_path, cov_source=["repo"], has_cov_plugin=True)
 
     lines = doctor._coverage_section(config, state)
 
-    assert f"- Collection folder: `{dag_folder}`" in lines
     assert "- Dag folder covered by `--cov=repo`" in lines
 
 
@@ -635,7 +598,6 @@ def test_coverage_section_reports_an_uncovered_dag_folder(
     state = _state(tmp_path / "scratch")
     dag_folder = tmp_path / "repo" / "dags"
     monkeypatch.setattr(doctor, "_dag_folder", lambda _config: dag_folder)
-    monkeypatch.setattr(doctor, "collection_folder", lambda _config: None)
     config = _coverage_config(tmp_path, cov_source=["src"], has_cov_plugin=True)
 
     lines = doctor._coverage_section(config, state)
@@ -718,11 +680,23 @@ def test_overrides_section_lists_declared_overrides() -> None:
 
 @pytest.mark.parametrize(
     "key",
-    ["smtp_password", "broker_url", "jwt_secret", "fernet_key", "sql_alchemy_conn", "api_token"],
-    ids=["password", "url", "secret", "key", "conn", "token"],
+    [
+        "smtp_password",
+        "broker_url",
+        "jwt_secret",
+        "fernet_key",
+        "sql_alchemy_conn",
+        "api_token",
+        "backend_kwargs",
+    ],
+    ids=["password", "url", "secret", "key", "conn", "token", "kwargs"],
 )
 def test_overrides_section_redacts_a_credential_value(key: str) -> None:
-    """Keep a declared credential out of a report meant to be pasted into a bug report."""
+    """Keep a declared credential out of a report meant to be pasted into a bug report.
+
+    Parameters:
+        key: str naming a configuration option that carries a credential.
+    """
 
     lines = doctor._overrides_section({("some", key): "hunter2!"})
 
@@ -738,7 +712,6 @@ def test_render_doctor_report_combines_every_section(
     monkeypatch.setattr(doctor, "resolve_capabilities", lambda: CAPABILITIES)
     monkeypatch.setattr(doctor, "_resolve_executor", lambda: "LocalExecutor")
     monkeypatch.setattr(doctor, "_dag_folder", lambda _config: tmp_path / "repo" / "dags")
-    monkeypatch.setattr(doctor, "collection_folder", lambda _config: None)
 
     def _fake_get_bootstrap_state(config: Any) -> Any:
         """Return the fabricated state regardless of the passed configuration."""
@@ -773,6 +746,74 @@ def test_render_doctor_report_combines_every_section(
     assert not report.endswith("\n\n")
 
 
+@pytest.mark.parametrize(
+    ("options", "warns"),
+    [
+        (("--testmon",), True),
+        (("--testmon-noselect",), True),
+        (("--testmon-nocollect",), True),
+        (("--testmon-forceselect",), True),
+        ((), False),
+        (("--testmon", "--no-testmon"), False),
+    ],
+)
+def test_airflow_doctor_warns_about_cached_fixture_selection(
+    pytester: pytest.Pytester, options: tuple[str, ...], warns: bool
+) -> None:
+    """Warn for every requested testmon mode before collection or fixture execution.
+
+    Parameters:
+        pytester: pytest.Pytester creating an isolated consumer project.
+        options: tuple[str, ...] activating or disabling testmon modes.
+        warns: bool indicating whether a selection warning is expected.
+    """
+
+    pytester.makeconftest('''
+        import pytest
+
+        def pytest_addoption(parser: pytest.Parser) -> None:
+            """Register testmon's public activation options without its dependency.
+
+            Parameters:
+                parser: pytest.Parser accepting the synthetic plugin's options.
+            """
+            names = (
+                "testmon", "testmon-noselect", "testmon-nocollect",
+                "testmon-forceselect", "no-testmon",
+            )
+            for name in names:
+                dest = name if name == "no-testmon" else name.replace("-", "_")
+                parser.addoption("--" + name, action="store_true", dest=dest)
+
+        @pytest.fixture(scope="session")
+        def shared_value() -> str:
+            """Fail if the diagnostic command executes a cached fixture.
+
+            Returns:
+                str never returned by this sentinel fixture.
+
+            Raises:
+                AssertionError: Doctor incorrectly executed a fixture.
+            """
+            raise AssertionError("doctor must not execute fixtures")
+    ''')
+    pytester.makepyfile('raise AssertionError("doctor must not collect tests")')
+
+    result = pytester.runpytest_subprocess("--airflow-doctor", *options)
+
+    assert result.ret == 0
+    output = result.stdout.str()
+    assert ("SELECTION NOT TRUSTED" in output) is warns
+    if warns:
+        assert "non-function-scoped fixtures" in output
+        assert "first consumer" in output
+        assert "conftest.py" in output
+        assert "dag_bag" in output
+        assert "dag_corpus" in output
+    else:
+        assert "not requested (or disabled by `--no-testmon`)" in output
+
+
 def test_airflow_doctor_prints_report_and_exits(pytester: pytest.Pytester) -> None:
     """Print the full report and exit before any test collection or run."""
 
@@ -783,14 +824,14 @@ def test_airflow_doctor_prints_report_and_exits(pytester: pytest.Pytester) -> No
     assert result.ret == 0
     result.stdout.fnmatch_lines(
         [
-            "# pytest-airflow-in-a-box diagnostics",
+            "# painbox diagnostics",
             "*## Storage*",
             "*Reason:*",
             "*## AIRFLOW_HOME and database*",
             "*AIRFLOW_HOME*",
             "*Database URL scheme:*",
             "*## Versions and capabilities*",
-            "*pytest-airflow-in-a-box*",
+            "*painbox*",
             "*Apache Airflow:*",
             "*## Executor*",
             "*core.executor*: `*`",
@@ -800,12 +841,12 @@ def test_airflow_doctor_prints_report_and_exits(pytester: pytest.Pytester) -> No
             "*airflow_worker_env_drift*: `error`*",
             "*## Dag coverage*",
             "*- Dag folder: *scratch fallback*",
-            "*- Collection folder: not configured*",
             "*## API server*",
             "*Not started*",
         ]
     )
     assert "test_never_runs" not in result.stdout.str()
+    assert "SELECTION NOT TRUSTED" not in result.stdout.str()
     assert "could not resolve" not in result.stdout.str()
 
 

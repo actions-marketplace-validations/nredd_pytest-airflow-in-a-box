@@ -1,6 +1,6 @@
 """Test the `airflow_components` registration sandbox fixture.
 
-`pytest_airflow_in_a_box._compat.components` (see `tests/compat/test_component_sandbox_compat.py`)
+`painbox._compat.components` (see `tests/compat/test_component_sandbox_compat.py`)
 already exercises every snapshot/restore function's own mechanics exhaustively. This
 file's job is different: prove the FIXTURE wires `check_component` gating and those
 mechanics together correctly, and that a component registered through it is really live
@@ -31,10 +31,10 @@ from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.secrets.base_secrets import BaseSecretsBackend
 from airflow.timetables.base import Timetable
 
-from pytest_airflow_in_a_box._compat import components as sandbox
-from pytest_airflow_in_a_box._compat.capabilities import resolve_capabilities
-from pytest_airflow_in_a_box.components import ComponentContractError, ComponentSandboxError
-from pytest_airflow_in_a_box.fixtures import components as fixture_components
+from painbox._compat import components as sandbox
+from painbox._compat.capabilities import resolve_capabilities
+from painbox.components import ComponentContractError, ComponentSandboxError
+from painbox.fixtures import components as fixture_components
 
 # Skipping (not faking) on 3.1.x legs is the honest choice for the tests below that
 # genuinely need the real Task SDK listener manager; the 3.1 dispatch branches
@@ -48,7 +48,7 @@ _NEEDS_TASK_LISTENER_MANAGER = pytest.mark.skipif(
 )
 
 if TYPE_CHECKING:
-    from pytest_airflow_in_a_box.types import ComponentRegistry, DagMaker
+    from painbox.types import ComponentRegistry, DagMaker
 
 # `provider_package` (in this corpus) supplies `ExampleExecutor`, an already-conformant,
 # module-level `BaseExecutor` -- `executor()` requires a real importable module path, so
@@ -335,8 +335,8 @@ def test_listener_task_only_still_rejects_a_core_only_hookspec_listener(
 def test_scoped_listener_problems_filters_by_requested_scope() -> None:
     """Filter each manager-scope problem code by its own requested-scope flag alone."""
 
-    from pytest_airflow_in_a_box.components import ComponentReport
-    from pytest_airflow_in_a_box.fixtures.components import _scoped_listener_problems
+    from painbox.components import ComponentReport
+    from painbox.fixtures.components import _scoped_listener_problems
 
     problems = (
         sandbox.ComponentProblem(
@@ -965,7 +965,7 @@ def test_finalize_logs_additional_failures_beyond_the_first(
         patcher.setattr(sandbox, "restore_secrets_backend_list", _boom_secrets)
 
         with (
-            caplog.at_level(logging.ERROR, logger="pytest_airflow_in_a_box.fixtures.components"),
+            caplog.at_level(logging.ERROR, logger="painbox.fixtures.components"),
             pytest.raises(RuntimeError, match="first failure"),
         ):
             cast("Any", airflow_components).finalize()
@@ -1091,7 +1091,9 @@ def test_gate_strict_policy_blocks_every_problem(
 
     with pytest.raises(ComponentContractError, match="timetable-serialize-pair-incomplete"):
         fixture_components._gate_and_register_timetable(
-            _PolicySerializeOnlyTimetable(), fixture_components._STRICT_TIMETABLE
+            # Keep the incomplete protocol double that the strict gate must reject.
+            cast("Any", _PolicySerializeOnlyTimetable)(),
+            fixture_components._STRICT_TIMETABLE,
         )
 
     assert recorded_registrations == []
@@ -1103,9 +1105,9 @@ def test_gate_schedule_policy_warns_and_registers_on_a_nonblocking_problem(
 ) -> None:
     """Downgrade every non-futile problem to a warning and still register."""
 
-    timetable = _PolicySerializeOnlyTimetable()
+    timetable = cast("Any", _PolicySerializeOnlyTimetable)()
 
-    with caplog.at_level(logging.WARNING, logger="pytest_airflow_in_a_box.fixtures.components"):
+    with caplog.at_level(logging.WARNING, logger="painbox.fixtures.components"):
         fixture_components._gate_and_register_timetable(
             timetable, fixture_components._SCHEDULE_TIMETABLE
         )
@@ -1125,14 +1127,14 @@ def test_gate_policy_with_warn_nonblocking_off_stays_silent(
     silently dropped, registration proceeds.
     """
 
-    timetable = _PolicySerializeOnlyTimetable()
+    timetable = cast("Any", _PolicySerializeOnlyTimetable)()
     policy = fixture_components._TimetablePolicy(
         blocking=frozenset({sandbox.TIMETABLE_LOCAL_QUALNAME}),
         warn_nonblocking=False,
         require_instance=False,
     )
 
-    with caplog.at_level(logging.WARNING, logger="pytest_airflow_in_a_box.fixtures.components"):
+    with caplog.at_level(logging.WARNING, logger="painbox.fixtures.components"):
         fixture_components._gate_and_register_timetable(timetable, policy)
 
     assert recorded_registrations == [timetable]
@@ -1149,7 +1151,7 @@ def test_gate_schedule_policy_blocks_a_local_qualname(
 
     with pytest.raises(ComponentContractError, match="timetable-local-qualname"):
         fixture_components._gate_and_register_timetable(
-            _LocalTimetable(), fixture_components._SCHEDULE_TIMETABLE
+            cast("Any", _LocalTimetable)(), fixture_components._SCHEDULE_TIMETABLE
         )
 
     assert recorded_registrations == []
@@ -1268,7 +1270,7 @@ def test_registrations_leave_no_trace_across_tests(
 
 
         def test_register_everything(airflow_components):
-            from pytest_airflow_in_a_box._compat import components as sandbox
+            from painbox._compat import components as sandbox
 
             airflow_components.plugin(_Plugin)
             task_manager = sandbox.listener_managers()[1]
@@ -1292,7 +1294,7 @@ def test_registrations_leave_no_trace_across_tests(
 
 
         def test_nothing_leaked(airflow_components):
-            from pytest_airflow_in_a_box._compat import components as sandbox
+            from painbox._compat import components as sandbox
 
             core_module, sdk_module = sandbox._plugins_manager_modules()
             plugin_names = {
@@ -1348,6 +1350,6 @@ def test_registrations_leave_no_trace_across_tests(
     # different name without this. Matches `tests/fixtures/test_dag.py`'s identical
     # nested-pytester idiom.
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    result = pytester.runpytest_subprocess("-p", "pytest_airflow_in_a_box.plugin", "-q")
+    result = pytester.runpytest_subprocess("-p", "painbox.plugin", "-q")
 
     result.assert_outcomes(passed=2)

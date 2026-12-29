@@ -10,7 +10,7 @@ from __future__ import annotations
 import gc
 import logging
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from pathlib import Path
 from typing import Any, cast
@@ -27,12 +27,12 @@ from airflow.utils.session import create_session
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from pytest_airflow_in_a_box._compat import dag as dag_compat
-from pytest_airflow_in_a_box._compat import registry
-from pytest_airflow_in_a_box._compat.dag import DagCleanupError, DagPersistenceError
-from pytest_airflow_in_a_box.components import ComponentContractError
-from pytest_airflow_in_a_box.fixtures import dag as dag_fixture
-from pytest_airflow_in_a_box.fixtures.dag import (
+from painbox._compat import dag as dag_compat
+from painbox._compat import registry
+from painbox._compat.dag import DagCleanupError, DagPersistenceError
+from painbox.components import ComponentContractError
+from painbox.fixtures import dag as dag_fixture
+from painbox.fixtures.dag import (
     DAG_ID_MAX_LENGTH,
     DEFAULT_START_DATE,
     _bundle_name,
@@ -40,7 +40,7 @@ from pytest_airflow_in_a_box.fixtures.dag import (
     _DagRunner,
     _default_dag_id,
 )
-from pytest_airflow_in_a_box.types import ComponentRegistry, DagMaker, RunDag
+from painbox.types import ComponentRegistry, DagMaker, RunDag
 
 pytestmark = pytest.mark.db_test
 
@@ -547,7 +547,7 @@ def test_default_start_date_ladder(dag_maker: DagMaker) -> None:
         dag_maker: DagMaker building the fixture-owned Dags.
     """
 
-    explicit = datetime(2019, 5, 6, tzinfo=timezone.utc)
+    explicit = datetime(2019, 5, 6, tzinfo=UTC)
 
     with dag_maker(dag_id="ladder_bare") as bare_dag:
         EmptyOperator(task_id="empty")
@@ -785,7 +785,7 @@ def test_explicit_run_after_wins_over_the_interval_default(dag_maker: DagMaker) 
         dag_maker: DagMaker building the fixture-owned Dag.
     """
 
-    explicit = datetime(2016, 4, 5, tzinfo=timezone.utc)
+    explicit = datetime(2016, 4, 5, tzinfo=UTC)
     with dag_maker(dag_id="explicit_run_after"):
         EmptyOperator(task_id="empty")
 
@@ -834,11 +834,11 @@ def test_timetable_returns_the_scheduler_timetable(dag_maker: DagMaker) -> None:
     with dag_maker(
         dag_id="timetable_handle",
         schedule=timedelta(days=1),
-        start_date=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        start_date=datetime(2024, 1, 1, tzinfo=UTC),
     ):
         EmptyOperator(task_id="empty")
 
-    run_after = datetime(2024, 3, 4, tzinfo=timezone.utc)
+    run_after = datetime(2024, 3, 4, tzinfo=UTC)
     interval = dag_maker.timetable.infer_manual_data_interval(run_after=run_after)
 
     assert interval.end == run_after
@@ -1098,7 +1098,7 @@ def test_cleanup_dag_tolerates_a_dead_borrowed_handle(
         session_owned=False,
     )
 
-    with caplog.at_level(logging.INFO, logger="pytest_airflow_in_a_box._compat.dag"):
+    with caplog.at_level(logging.INFO, logger="painbox._compat.dag"):
         dag_compat.cleanup_dag(record)
 
     assert cleaned == [record]
@@ -1131,6 +1131,46 @@ def test_cleanup_dag_open_failure_never_closes_a_borrowed_session(
     with pytest.raises(DagCleanupError, match="Could not clean Airflow Dag metadata"):
         dag_compat.cleanup_dag(record)
 
+    assert borrowed.rollbacks == 1
+    assert borrowed.closes == 0
+
+
+def test_cleanup_dag_interrupted_open_preserves_borrowed_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Leave the borrowed session open if opening the cleanup session is interrupted.
+
+    Parameters:
+        monkeypatch: pytest.MonkeyPatch replacing the cleanup session factory.
+    """
+
+    borrowed: Any = _TouchRecordingSession()
+
+    def interrupt_open(dag_id: str) -> Any:
+        """Interrupt opening the replacement session.
+
+        Parameters:
+            dag_id: str identifying the Dag being cleaned up.
+
+        Raises:
+            KeyboardInterrupt: The cleanup session open was interrupted.
+        """
+
+        raise KeyboardInterrupt(dag_id)
+
+    monkeypatch.setattr(dag_compat, "open_dag_session", interrupt_open)
+    record = dag_compat.DagPersistenceRecord(
+        dag_id="borrowed_teardown_interrupted",
+        bundle_name="borrowed_teardown_bundle",
+        session=borrowed,
+        session_owned=False,
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        dag_compat.cleanup_dag(record)
+
+    assert record.session is borrowed
+    assert record.session_owned is False
     assert borrowed.rollbacks == 1
     assert borrowed.closes == 0
 
@@ -1597,7 +1637,7 @@ def test_function_scope_cleanup_and_shared_bundle_preservation(
         from airflow.utils.session import create_session
         from sqlalchemy import func, select
 
-        from pytest_airflow_in_a_box.fixtures.dag import _bundle_name
+        from painbox.fixtures.dag import _bundle_name
 
         pytestmark = pytest.mark.db_test
         DAG_ID = "pytester_cleanup"
@@ -1630,7 +1670,7 @@ def test_function_scope_cleanup_and_shared_bundle_preservation(
     )
 
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    result = pytester.runpytest_subprocess("-p", "pytest_airflow_in_a_box.plugin", "-q")
+    result = pytester.runpytest_subprocess("-p", "painbox.plugin", "-q")
 
     result.assert_outcomes(passed=2)
 
@@ -1671,7 +1711,7 @@ def test_shared_caller_bundle_name_cleans_up_after_last_reference(
     )
 
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    result = pytester.runpytest_subprocess("-p", "pytest_airflow_in_a_box.plugin", "-q")
+    result = pytester.runpytest_subprocess("-p", "painbox.plugin", "-q")
 
     result.assert_outcomes(passed=2)
 
@@ -1710,7 +1750,7 @@ def test_borrowed_session_cleanup_survives_session_finalization(
     )
 
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    result = pytester.runpytest_subprocess("-p", "pytest_airflow_in_a_box.plugin", "-q")
+    result = pytester.runpytest_subprocess("-p", "painbox.plugin", "-q")
 
     result.assert_outcomes(passed=2)
 
@@ -1760,7 +1800,7 @@ def test_borrowed_session_cleanup_survives_an_uncommitted_flush(
     )
 
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    result = pytester.runpytest_subprocess("-p", "pytest_airflow_in_a_box.plugin", "-q")
+    result = pytester.runpytest_subprocess("-p", "painbox.plugin", "-q")
 
     result.assert_outcomes(passed=2)
 
@@ -1831,7 +1871,7 @@ def test_leaked_dag_id_from_a_previous_test_is_replaced(
 
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
-    result = pytester.runpytest_subprocess("-p", "pytest_airflow_in_a_box.plugin", "-q")
+    result = pytester.runpytest_subprocess("-p", "painbox.plugin", "-q")
 
     result.assert_outcomes(passed=3)
 
@@ -1993,7 +2033,7 @@ def test_run_dag_passes_through_run_id_logical_date_and_dag_run_kwargs(
     dag = dag_compat.build_dag("run_dag_passthrough", __file__, {})
     with dag:
         EmptyOperator(task_id="only")
-    pinned_date = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    pinned_date = datetime(2024, 1, 1, tzinfo=UTC)
 
     result = run_dag(
         dag,
@@ -2025,7 +2065,7 @@ def test_run_dag_keeps_current_utc_dating_for_non_manual_runs(run_dag: RunDag) -
         __file__,
         {
             "schedule": timedelta(days=1),
-            "start_date": datetime(2020, 1, 1, tzinfo=timezone.utc),
+            "start_date": datetime(2020, 1, 1, tzinfo=UTC),
             "catchup": True,
         },
     )
@@ -2036,7 +2076,7 @@ def test_run_dag_keeps_current_utc_dating_for_non_manual_runs(run_dag: RunDag) -
     result = run_dag(dag, dag_run_kwargs={"run_type": "scheduled"})
 
     assert result.dag_run.logical_date >= before
-    assert str(result.run_id).startswith("manual__pytest-airflow-in-a-box")
+    assert str(result.run_id).startswith("manual__painbox")
 
 
 def test_scheduled_run_uses_a_trigger_timetables_own_run_info(
@@ -2086,7 +2126,7 @@ def test_explicit_date_on_a_trigger_timetable_degrades_to_manual_inference(
 
     from airflow.timetables.trigger import CronTriggerTimetable
 
-    explicit = datetime(2016, 2, 3, tzinfo=timezone.utc)
+    explicit = datetime(2016, 2, 3, tzinfo=UTC)
     with dag_maker(
         dag_id="trigger_timetable_explicit",
         schedule=CronTriggerTimetable("0 0 * * *", timezone="UTC"),
@@ -2182,7 +2222,7 @@ def test_dag_maker_leaves_builtin_timetables_alone(dag_maker: DagMaker) -> None:
     with dag_maker(schedule=CronTriggerTimetable("@daily", timezone="UTC")):
         EmptyOperator(task_id="builtin")
 
-    from pytest_airflow_in_a_box._compat import components as sandbox_compat
+    from painbox._compat import components as sandbox_compat
 
     core_module, _sdk_module = sandbox_compat._plugins_manager_modules()
     plugin_names = {
@@ -2242,7 +2282,8 @@ def test_dag_factory_without_the_hook_skips_registration() -> None:
     class _InlineTimetable(Timetable):
         """Reach `build_dag` untouched; the None hook must short-circuit first."""
 
-    factory("no_hook_schedule", schedule=_InlineTimetable())
+    # Intentionally incomplete protocol double; only registration is under test.
+    factory("no_hook_schedule", schedule=cast("Any", _InlineTimetable)())
 
     assert type(factory.dag.timetable) is _InlineTimetable
 
@@ -2329,8 +2370,9 @@ def test_dag_maker_warns_but_registers_a_gate_flagged_timetable(
     """
 
     with (
-        caplog.at_level(logging.WARNING, logger="pytest_airflow_in_a_box.fixtures.components"),
-        dag_maker(schedule=_SerializeOnlyTimetable()),
+        caplog.at_level(logging.WARNING, logger="painbox.fixtures.components"),
+        # Preserve the missing-method violations this negative conformance test needs.
+        dag_maker(schedule=cast("Any", _SerializeOnlyTimetable)()),
     ):
         EmptyOperator(task_id="lenient")
 
@@ -2349,7 +2391,7 @@ def test_dag_maker_rejects_a_local_scope_timetable(dag_maker: DagMaker) -> None:
         """Fail `timetable-local-qualname` by construction."""
 
     with pytest.raises(ComponentContractError, match="timetable-local-qualname"):
-        dag_maker(schedule=_LocalTimetable())
+        dag_maker(schedule=cast("Any", _LocalTimetable)())
 
 
 @pytest.mark.need_serialized_dag

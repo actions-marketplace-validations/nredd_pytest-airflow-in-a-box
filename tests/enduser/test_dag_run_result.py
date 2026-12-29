@@ -19,7 +19,7 @@ import pytest
 from airflow.triggers.base import BaseTrigger, TriggerEvent
 from airflow.utils.state import DagRunState, TaskInstanceState
 
-from piab.matchers import (
+from painbox.matchers import (
     deferred,
     failed,
     not_run,
@@ -27,7 +27,8 @@ from piab.matchers import (
     succeeded,
     upstream_failed,
 )
-from piab.types import DagMaker
+from painbox.taskinstance import execute_dag_run
+from painbox.types import DagMaker
 
 pytestmark = [pytest.mark.compat, pytest.mark.db_test]
 
@@ -140,6 +141,24 @@ def test_run_executes_the_whole_dag_and_snapshots(dag_maker: DagMaker) -> None:
     assert result["consume"].xcom == 42
     assert len(result.tis) == 2
     assert result == {"produce": succeeded(21), "consume": succeeded(42)}
+
+
+def test_execute_dag_run_uses_the_attached_session_when_omitted(dag_maker: DagMaker) -> None:
+    """Preserve the optional-session whole-DagRun execution entry point.
+
+    Parameters:
+        dag_maker: DagMaker building a DagRun attached to its metadata session.
+    """
+
+    _linear_dag(dag_maker, "result_implicit_session")
+    dag_run = dag_maker.create_dagrun()
+
+    result = execute_dag_run(dag_run, dag_maker.dag)
+
+    assert result.success, result
+    assert result == {"produce": succeeded(21), "consume": succeeded(42)}
+    assert result.order == ["produce", "consume"]
+    assert result.errors == {}
 
 
 def test_run_repr_renders_the_per_task_table(dag_maker: DagMaker) -> None:
@@ -259,6 +278,59 @@ def test_run_records_branch_skips_without_executing_them(dag_maker: DagMaker) ->
     assert result["rejected"] == skipped()
 
 
+@pytest.mark.parametrize("middle_rule", ["all_success", "none_failed_min_one_success"])
+@pytest.mark.parametrize("tail_rule", ["none_failed", "all_done"])
+def test_run_settles_downstream_of_late_skip_in_one_pass(
+    dag_maker: DagMaker, middle_rule: str, tail_rule: str
+) -> None:
+    """Propagate trigger-rule skips before evaluating their runnable downstreams.
+
+    Parameters:
+        dag_maker: DagMaker building and running the persisted Dag.
+        middle_rule: str skipping the middle task when all its upstreams skip.
+        tail_rule: str allowing a tail to run after its upstream is skipped.
+    """
+
+    with dag_maker(dag_id=f"result_late_skip_{middle_rule}_{tail_rule}", schedule=None):
+
+        @task.short_circuit(ignore_downstream_trigger_rules=False)
+        def gate() -> bool:
+            return False
+
+        @task
+        def produce() -> int:
+            return 1
+
+        @task(trigger_rule=middle_rule)
+        def middle(value: int) -> int:
+            return value
+
+        @task(trigger_rule=tail_rule)
+        def tail(value: int | None) -> str:
+            return f"tail:{value}"
+
+        first: Any = produce.override(task_id="first")()
+        second: Any = produce.override(task_id="second")()
+        gate() >> [first, second]
+        passed: Any = middle(first)
+        second >> passed
+        tail(passed)
+
+    result = dag_maker.run()
+
+    assert result.success, result
+    assert result.state == DagRunState.SUCCESS
+    assert result == {
+        "gate": succeeded(),
+        "first": skipped(),
+        "second": skipped(),
+        "middle": skipped(),
+        "tail": succeeded("tail:None"),
+    }
+    assert result.errors == {}
+    assert result.order == ["gate", "tail"]
+
+
 def test_run_leaves_a_deferred_task_visible(dag_maker: DagMaker) -> None:
     """Settle a deferring task as `deferred` and keep the DagRun running."""
 
@@ -369,6 +441,41 @@ def test_run_success_follows_airflow_leaf_semantics(dag_maker: DagMaker) -> None
     assert isinstance(result.errors["boom"], ValueError)
 
 
+def test_run_preserves_errors_below_a_late_upstream_failure(dag_maker: DagMaker) -> None:
+    """Run an absorbing leaf in one pass without losing the original body error.
+
+    Parameters:
+        dag_maker: DagMaker building and running the persisted Dag.
+    """
+
+    with dag_maker(dag_id="result_late_upstream_failure"):
+
+        @task
+        def boom() -> None:
+            raise ValueError("original failure")
+
+        @task
+        def blocked() -> None:
+            raise AssertionError("blocked body must not run")
+
+        @task(trigger_rule="all_done")
+        def cleanup() -> str:
+            return "cleaned"
+
+        boom() >> blocked() >> cleanup()
+
+    result = dag_maker.run()
+
+    assert result.success, result
+    assert result == {
+        "boom": failed(ValueError),
+        "blocked": upstream_failed(),
+        "cleanup": succeeded("cleaned"),
+    }
+    assert result.order == ["boom", "cleanup"]
+    assert str(result.errors["boom"]) == "original failure"
+
+
 def test_run_rejects_a_foreign_dag_run(dag_maker: DagMaker) -> None:
     """Refuse a DagRun the factory's current Dag does not own."""
 
@@ -412,14 +519,16 @@ def test_run_ti_retries_a_failed_task_instance_to_success(
     the same persisted `TaskInstance` is what advances it past `up_for_retry`.
     `ignore_task_deps` bypasses Airflow's own "Not In Retry Period" dependency, which
     would otherwise hold the instance for the real `retry_delay` -- state math, not a
-    wall-clock wait. Bumping `try_number` before each `run_ti` call mirrors the same
-    scheduler-shaped step Airflow's own `Dag.test()` takes before every attempt
-    (`airflow.sdk.definitions.dag`), including the first, since a direct `run_ti` call
-    does not; skipping the first bump would leave `try_number` one behind Airflow's own
-    bookkeeping and understate how close a retry is to exhausting `max_tries`. Airflow
+    wall-clock wait. `run_ti` itself advances `try_number` for a new attempt, mirroring
+    the scheduler-shaped step Airflow's own `Dag.test()` takes before every attempt
+    (`airflow.sdk.definitions.dag`), so the caller never increments it by hand. Airflow
     2.x's pre-2.10 `try_number` is a read-only derived property rather than a plain
     column, so this recipe is 3.x-only -- matching the `airflow.sdk` import the doc
     example already requires.
+
+    Parameters:
+        dag_maker: DagMaker building the Dag and its run.
+        tmp_path: pathlib.Path holding the test files.
     """
 
     retried_marker = tmp_path / "retried"
@@ -439,21 +548,21 @@ def test_run_ti_retries_a_failed_task_instance_to_success(
         flaky()
 
     dag_run = dag_maker.create_dagrun()
-    ti = dag_maker.create_ti("flaky", dag_run)
-    ti.try_number += 1
-    dag_maker.session.commit()
 
     with pytest.raises(ValueError, match="nope"):
         dag_maker.run_ti("flaky", dag_run)
 
     ti = dag_maker.create_ti("flaky", dag_run)
-    assert ti.try_number == 1
     assert ti.state == TaskInstanceState.UP_FOR_RETRY
-    assert ti.next_retry_datetime() == ti.end_date + timedelta(minutes=5)
+    if ti.end_date is None:
+        # 3.4 archives the failed attempt and hands the retry its own unstarted row.
+        assert ti.try_number == 2
+        assert ti.start_date is None
+    else:
+        assert ti.try_number == 1
+        assert ti.next_retry_datetime() == ti.end_date + timedelta(minutes=5)
     assert retried_marker.exists()
 
-    ti.try_number += 1
-    dag_maker.session.commit()
     ti = dag_maker.run_ti("flaky", dag_run, ignore_ti_state=True, ignore_task_deps=True)
 
     assert ti.try_number == 2

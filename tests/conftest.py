@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+import os
 
 import pytest
 
-from pytest_airflow_in_a_box import record
-from pytest_airflow_in_a_box.bootstrap import (
+from painbox import record
+from painbox.bootstrap import (
     ISOLATED_WORKER_ENVIRONMENT_VARIABLE,
     STATE_ENVIRONMENT_VARIABLE,
 )
@@ -16,27 +17,7 @@ pytest_plugins = ["pytester"]
 
 # Root of this plugin's logger namespace. Every `LOGGER` in `src/` is a
 # `logging.getLogger(__name__)` beneath it.
-PLUGIN_LOGGER_ROOT = "pytest_airflow_in_a_box"
-
-# Dev-only marker for the migration orchestrator's real-uv/network e2e test
-# (tests/migration/test_e2e.py). Deliberately not part of the consumer-facing marker
-# surface in markers.py/defaults.py -- it gates this repo's own opt-in `make
-# test-migration-e2e` target, never something a plugin consumer would mark their tests
-# with.
-MIGRATION_E2E_MARKER = (
-    "migration_e2e: real uv/network migration-orchestrator end-to-end test "
-    "(opt in with `make test-migration-e2e`, excluded from `make test`/`make all`)"
-)
-
-
-def pytest_configure(config: pytest.Config) -> None:
-    """Register the dev-only `migration_e2e` marker.
-
-    Parameters:
-        config: pytest.Config for the active test session.
-    """
-
-    config.addinivalue_line("markers", MIGRATION_E2E_MARKER)
+PLUGIN_LOGGER_ROOT = "painbox"
 
 
 @pytest.fixture(autouse=True)
@@ -68,6 +49,11 @@ def _isolate_nested_pytest_environment(
 
     if "pytester" not in request.fixturenames:
         return
+    request.getfixturevalue("pytester")
+    # This suite tests our plugin, not AnyIO's independent pytest integration.
+    # AnyIO 4.14 imports deprecated CallSpec2 on pytest 9.2, which otherwise
+    # contaminates exact warning counts and aborts nested `-W error` runs.
+    monkeypatch.setenv("PYTEST_ADDOPTS", f"{os.environ.get('PYTEST_ADDOPTS', '')} -p no:anyio")
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
     monkeypatch.delenv(STATE_ENVIRONMENT_VARIABLE, raising=False)
     monkeypatch.delenv(ISOLATED_WORKER_ENVIRONMENT_VARIABLE, raising=False)

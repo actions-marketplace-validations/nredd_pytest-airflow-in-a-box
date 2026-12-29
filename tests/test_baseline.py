@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 
-from pytest_airflow_in_a_box import baseline, record
-from pytest_airflow_in_a_box._compat.capabilities import AirflowFamily
-from pytest_airflow_in_a_box.artifact import (
+from painbox import baseline, record
+from painbox._compat.capabilities import AirflowFamily
+from painbox.artifact import (
     ARTIFACT_SCHEMA_VERSION,
     Artifact,
     OutcomeEntry,
@@ -750,3 +750,39 @@ def test_register_options_exposes_selectors() -> None:
     """Expose the closed set of `--airflow-baseline-select` modes."""
 
     assert baseline.SELECTORS == ("passing", "failing", "new")
+
+
+_OLD_INSTALL = "/old/painbox/smoke.py::smoke::test_schedule_sanity"
+_NEW_INSTALL = "/new@venv/painbox/smoke.py::smoke::test_schedule_sanity"
+
+
+@pytest.mark.parametrize(
+    "recorded",
+    ["smoke::test_schedule_sanity", "::smoke::test_schedule_sanity", _OLD_INSTALL],
+)
+def test_baseline_matches_the_catalog_across_install_paths(tmp_path: Path, recorded: str) -> None:
+    """Select and xfail a live catalog item recorded by another install or release.
+
+    Parameters:
+        tmp_path: pathlib.Path holding the baseline artifacts.
+        recorded: str naming the node ID stored in both artifacts.
+    """
+
+    base = tmp_path / "base.json"
+    prior = tmp_path / "prior.json"
+    write_artifact(base, _artifact({recorded: _entry()}))
+    write_artifact(prior, _artifact({recorded: _entry(outcome="failed")}))
+    config = _fake_config(
+        airflow_baseline=str(base),
+        airflow_baseline_select="passing",
+        airflow_baseline_xfail=str(prior),
+    )
+    item = _item(_NEW_INSTALL)
+    items = [item]
+
+    session: Any = None
+    baseline.apply_selection_and_xfail(session, config, items)
+
+    assert items == [item]
+    assert len(item.added_markers) == 1
+    assert item.nodeid == _NEW_INSTALL

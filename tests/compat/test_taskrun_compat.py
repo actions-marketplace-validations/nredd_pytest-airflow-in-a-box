@@ -11,9 +11,13 @@ from typing import Any
 import pytest
 from airflow.utils.state import TaskInstanceState
 
-from pytest_airflow_in_a_box._compat import taskrun
-from pytest_airflow_in_a_box._compat.capabilities import TaskInstanceRunner
-from pytest_airflow_in_a_box.taskinstance import (
+from painbox._compat import taskrun
+from painbox._compat.capabilities import (
+    AirflowFamily,
+    TaskInstanceRunner,
+    TaskInstanceStorage,
+)
+from painbox.taskinstance import (
     DEFAULT_TRIGGER_TIMEOUT,
     TaskResolutionError,
     TriggerExecutionError,
@@ -81,6 +85,9 @@ class _TaskInstance:
         self.check_kwargs: dict[str, Any] | None = None
         self.refreshes = 0
         self.state: Any = None
+        self.try_number = 0
+        self.next_method: str | None = None
+        self.start_date: Any = "previously started"
 
     def refresh_from_task(self, task: Any, **kwargs: Any) -> None:
         """Attach a task while accepting release-specific keywords."""
@@ -195,8 +202,10 @@ def _capabilities(
     """
 
     return SimpleNamespace(
+        family=(AirflowFamily.V2 if runner is TaskInstanceRunner.LEGACY_RUN else AirflowFamily.V3),
         task_instance_runner=runner,
         refresh_from_task_supports_dag_run=dag_run_refresh,
+        task_instance_storage=TaskInstanceStorage.SINGLE_ROW,
     )
 
 
@@ -407,8 +416,105 @@ def test_sdk_runner_checks_dependencies_and_refreshes_original(
         "session": session,
     }
     assert calls == [(ti, task)]
-    assert session.commits == 1
+    assert session.commits == 2
     assert session.expirations == 1
+    assert ti.refreshes == 1
+
+
+@pytest.mark.parametrize(
+    ("state", "next_method"),
+    [
+        (TaskInstanceState.SCHEDULED, None),
+        (TaskInstanceState.QUEUED, None),
+        (TaskInstanceState.RUNNING, None),
+        (TaskInstanceState.DEFERRED, None),
+        (TaskInstanceState.UP_FOR_RESCHEDULE, None),
+        (None, "execute_complete"),
+    ],
+)
+def test_continuing_attempt_preserves_its_counter(
+    monkeypatch: pytest.MonkeyPatch, state: Any, next_method: str | None
+) -> None:
+    """Preserve counters already assigned by scheduling or a prior execution.
+
+    Parameters:
+        monkeypatch: pytest.MonkeyPatch installing Airflow runner doubles.
+        state: Any containing the instance's pre-execution state.
+        next_method: str | None identifying a deferred continuation.
+    """
+
+    ti: Any = _TaskInstance()
+    ti.state = state
+    ti.next_method = next_method
+    ti.try_number = 4
+    session: Any = _Session()
+    _prepare_sdk_runner(monkeypatch, SimpleNamespace(error=None))
+
+    task: Any = object()
+    run_task_instance(ti, task, session=session)
+
+    assert ti.try_number == 4
+
+
+def test_never_started_successor_keeps_its_attempt_number(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the number an Airflow 3.4 retry or clear already assigned to its new row.
+
+    Parameters:
+        monkeypatch: pytest.MonkeyPatch installing Airflow runner doubles.
+    """
+
+    ti: Any = _TaskInstance()
+    ti.try_number = 2
+    ti.start_date = None
+    session: Any = _Session()
+    _prepare_sdk_runner(monkeypatch, SimpleNamespace(error=None))
+    capabilities = _capabilities(TaskInstanceRunner.SDK_RUN_TASK)
+    capabilities.task_instance_storage = TaskInstanceStorage.PER_ATTEMPT
+    monkeypatch.setattr(taskrun, "resolve_capabilities", lambda: capabilities)
+
+    task: Any = object()
+    run_task_instance(ti, task, session=session)
+
+    assert ti.try_number == 2
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_airflow31_advances_attempt_between_gate_and_raw_execution(
+    monkeypatch: pytest.MonkeyPatch, raises: bool
+) -> None:
+    """Apply scheduler counters before Airflow 3.1's raw entry point too.
+
+    Parameters:
+        monkeypatch: pytest.MonkeyPatch installing Airflow runner doubles.
+        raises: bool selecting an execution failure to exercise refresh cleanup.
+    """
+
+    ti: Any = _TaskInstance()
+    session: Any = _Session()
+    _prepare_sdk_runner(monkeypatch, SimpleNamespace(error=None))
+    capabilities = _capabilities(TaskInstanceRunner.LEGACY_RUN)
+    capabilities.family = AirflowFamily.V3
+    monkeypatch.setattr(taskrun, "resolve_capabilities", lambda: capabilities)
+    attempts = []
+
+    def raw_run() -> None:
+        """Observe the task-visible counter before optionally failing."""
+
+        attempts.append(ti.try_number)
+        if raises:
+            raise ValueError("raw execution failed")
+
+    ti._run_raw_task = raw_run
+    task: Any = object()
+    if raises:
+        with pytest.raises(ValueError, match="raw execution failed"):
+            run_task_instance(ti, task, session=session)
+    else:
+        assert run_task_instance(ti, task, session=session) is ti
+
+    assert attempts == [1]
     assert ti.refreshes == 1
 
 
@@ -500,6 +606,7 @@ def test_sdk_dependency_rejection_returns_refreshed_original(
 
     assert result is ti
     assert calls == []
+    assert ti.try_number == 0
     assert session.expirations == 1
     assert ti.refreshes == 1
 
@@ -930,10 +1037,16 @@ def _execution_dag(*tasks: SimpleNamespace) -> SimpleNamespace:
     )
 
 
-def test_execute_dag_run_runs_every_instance_and_snapshots(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("with_session", [False, True])
+def test_drive_dag_run_runs_every_instance_and_snapshots(
+    monkeypatch: pytest.MonkeyPatch, with_session: bool
 ) -> None:
-    """Run instances in graph order, settle, and capture states, xcoms, and order."""
+    """Run and snapshot instances with an explicit or Airflow-managed session.
+
+    Parameters:
+        monkeypatch: pytest.MonkeyPatch isolating task-body execution.
+        with_session: bool selecting an explicit transaction-owning session.
+    """
 
     upstream = _ExecutionTaskInstance("produce", xcom=21)
     downstream = _ExecutionTaskInstance("consume", xcom=42)
@@ -945,7 +1058,7 @@ def test_execute_dag_run_runs_every_instance_and_snapshots(
         SimpleNamespace(task_id="produce", is_mapped=False),
         SimpleNamespace(task_id="consume", is_mapped=False),
     )
-    session: Any = _ExecutionSession()
+    session: Any = _ExecutionSession() if with_session else None
     executed: list[str] = []
 
     def fake_run(ti: Any, task: Any, **kwargs: Any) -> Any:
@@ -954,9 +1067,9 @@ def test_execute_dag_run_runs_every_instance_and_snapshots(
         ti.state = "success"
         return ti
 
-    monkeypatch.setattr(taskrun, "run_task_instance", fake_run)
+    monkeypatch.setattr(taskrun, "dependencies_met", lambda *_args, **_kwargs: True)
 
-    result = execute_dag_run(dag_run, dag, session=session)
+    result = taskrun.drive_dag_run(dag_run, dag, session, fake_run)
 
     assert result.success
     assert executed == ["produce", "consume"]
@@ -964,10 +1077,14 @@ def test_execute_dag_run_runs_every_instance_and_snapshots(
     assert result.states == {"produce": "success", "consume": "success"}
     assert result.xcoms == {"produce": 21, "consume": 42}
     assert result.errors == {}
-    assert session.expirations == 1
-    assert session.commits == 1
+    if with_session:
+        assert session.expirations == 1
+        assert session.commits == 1
     assert dag_run.update_calls == 1
-    assert upstream.pull_kwargs == {"task_ids": "produce", "session": session}
+    assert upstream.pull_kwargs == {
+        "task_ids": "produce",
+        **({"session": session} if with_session else {}),
+    }
 
 
 def test_execute_dag_run_captures_failures_and_leaves_blocked_instances(
@@ -995,15 +1112,17 @@ def test_execute_dag_run_captures_failures_and_leaves_blocked_instances(
             raise ValueError("nope")
         return ti  # Unmet dependencies: the instance keeps its `None` state.
 
+    monkeypatch.setattr(taskrun, "dependencies_met", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(taskrun, "run_task_instance", fake_run)
 
-    result = execute_dag_run(dag_run, dag)
+    session: Any = _ExecutionSession()
+    result = execute_dag_run(dag_run, dag, session=session)
 
     assert not result.success
     assert result.order == ["boom"]
     assert result.states == {"boom": "failed", "consume": "upstream_failed"}
     assert isinstance(result.errors["boom"], ValueError)
-    assert consume.pull_kwargs == {"task_ids": "consume"}
+    assert consume.pull_kwargs == {"task_ids": "consume", "session": session}
 
 
 def test_execute_dag_run_never_reruns_presettled_instances(
@@ -1021,7 +1140,8 @@ def test_execute_dag_run_never_reruns_presettled_instances(
 
     monkeypatch.setattr(taskrun, "run_task_instance", fail_run)
 
-    result = execute_dag_run(dag_run, dag)
+    session: Any = _ExecutionSession()
+    result = execute_dag_run(dag_run, dag, session=session)
 
     assert result.order == []
     assert result.states == {"branch_dropped": "skipped"}
@@ -1058,6 +1178,7 @@ def test_execute_dag_run_expands_mapped_placeholders(
         return ti
 
     monkeypatch.setattr(taskrun, "_try_expand_mapped_task", fake_expand)
+    monkeypatch.setattr(taskrun, "dependencies_met", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(taskrun, "run_task_instance", fake_run)
 
     result = execute_dag_run(dag_run, dag, session=session)
@@ -1119,6 +1240,7 @@ def test_execute_dag_run_waits_for_upstreams_before_expanding(
         del args
         raise AssertionError("expansion must wait for settled upstreams")
 
+    monkeypatch.setattr(taskrun, "dependencies_met", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(taskrun, "run_task_instance", fake_run)
     monkeypatch.setattr(taskrun, "_try_expand_mapped_task", fail_expand)
 
@@ -1141,10 +1263,12 @@ def test_execute_dag_run_propagates_plugin_contract_failures(
         del ti, task, kwargs
         raise TaskResolutionError("no executable task")
 
+    monkeypatch.setattr(taskrun, "dependencies_met", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(taskrun, "run_task_instance", fail_run)
 
+    session: Any = _ExecutionSession()
     with pytest.raises(TaskResolutionError, match="no executable task"):
-        execute_dag_run(dag_run, dag)
+        execute_dag_run(dag_run, dag, session=session)
 
 
 def test_try_expand_mapped_task_requires_a_session() -> None:
@@ -1219,8 +1343,9 @@ def test_settle_dag_run_bounds_states_that_never_stabilize() -> None:
 
 
 @pytest.mark.parametrize("dag_run_refresh", [True, False], ids=["3.3-shape", "3.1-shape"])
+@pytest.mark.parametrize("settled_state", [None, "skipped", "upstream_failed"])
 def test_dependencies_met_refreshes_through_the_certified_signature(
-    monkeypatch: pytest.MonkeyPatch, dag_run_refresh: bool
+    monkeypatch: pytest.MonkeyPatch, dag_run_refresh: bool, settled_state: str | None
 ) -> None:
     """Refresh from the persisted task through whichever signature the release carries.
 
@@ -1231,6 +1356,7 @@ def test_dependencies_met_refreshes_through_the_certified_signature(
     Parameters:
         monkeypatch: pytest.MonkeyPatch replacing the capability probe and the refresh.
         dag_run_refresh: bool selecting the certified refresh signature.
+        settled_state: str | None set by dependency evaluation despite a passing status.
     """
 
     dag_run = object()
@@ -1253,9 +1379,17 @@ def test_dependencies_met_refreshes_through_the_certified_signature(
         lambda *args: refreshes.append(args),
     )
     session: Any = _Session()
-    ti: Any = SimpleNamespace(are_dependencies_met=lambda **_kwargs: True)
+    ti: Any = SimpleNamespace(state=None)
 
-    assert taskrun.dependencies_met(ti, session=session) is True
+    def evaluate_dependencies(**_kwargs: Any) -> bool:
+        """Model older Airflow returning true after a trigger-rule state change."""
+
+        ti.state = settled_state
+        return True
+
+    ti.are_dependencies_met = evaluate_dependencies
+
+    assert taskrun.dependencies_met(ti, session=session) is (settled_state is None)
     assert refreshes == [
         ((ti, scheduler_task, dag_run) if dag_run_refresh else (ti, scheduler_task))
     ]
